@@ -57,7 +57,7 @@ function createWindow(): void {
     show: false,
     titleBarStyle: 'hiddenInset',
     autoHideMenuBar: true,
-    ...(process.platform === 'linux' ? { icon } : {}),
+    ...(process.platform === 'darwin' ? {} : { icon }),
     webPreferences: {
       preload: path.join(__dirname, '../preload/index.js'),
       sandbox: false,
