@@ -9,6 +9,7 @@ import { registerImportHandlers } from './ipc/import.handler'
 import { registerCacheHandlers } from './ipc/cache.handler'
 import { registerTagHandlers } from './ipc/tag.handler'
 import { registerShareHandlers } from './ipc/share.handler'
+import { stopAllShares } from './services/share.service'
 import { registerExportHandlers } from './ipc/export.handler'
 import { registerUpdateHandlers } from './ipc/update.handler'
 import {
@@ -518,6 +519,7 @@ app.on('window-all-closed', () => {
 })
 
 app.on('will-quit', () => {
+  stopAllShares()
   closeDatabase()
 })
 

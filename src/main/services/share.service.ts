@@ -3,7 +3,7 @@ import { WebSocketServer, WebSocket } from 'ws'
 import * as fs from 'fs'
 import * as path from 'path'
 import * as os from 'os'
-import { BrowserWindow, app } from 'electron'
+import { BrowserWindow, net } from 'electron'
 import { v4 as uuid } from 'uuid'
 import { getDb, persistDatabase, repairDatabaseTags } from '../db/connection'
 import { toggleNicknameTag } from './tag.service'
@@ -13,29 +13,15 @@ import { syncEventJsonPhotos } from '../ipc/event.handler'
 import { generateThumbnail, generateMedium, getRawPreviewBuffer } from './thumbnail.service'
 import { restoreCameraMetadata } from '../ipc/photo.handler'
 import Bonjour from 'bonjour-service'
-import { Tunnel, use as setCloudflaredBin } from 'cloudflared'
-
-// When packaged in asar, child_process.spawn() cannot resolve the asar-internal path for the
-// cloudflared binary. Override to the real filesystem path (app.asar.unpacked).
-if (app.isPackaged) {
-  const unpackedBin = path.join(
-    app.getAppPath().replace('.asar', '.asar.unpacked'),
-    'node_modules',
-    'cloudflared',
-    'bin',
-    process.platform === 'win32' ? 'cloudflared.exe' : 'cloudflared'
-  )
-  if (fs.existsSync(unpackedBin)) {
-    setCloudflaredBin(unpackedBin)
-    console.log('[Share] Using unpacked cloudflared binary:', unpackedBin)
-  }
-}
+import { bin } from 'cloudflared'
+import { launchTunnel } from './quick-tunnel'
 
 interface TunnelInfo {
-  tunnel: Tunnel
-  url: string
-  reconnectAttempts: number
-  healthCheckInterval?: ReturnType<typeof setInterval>
+  controller: AbortController
+  url?: string
+  status: 'connecting' | 'connected' | 'reconnecting'
+  statusText: string
+  cancel: () => void
 }
 
 /** A connected web user */
@@ -2285,7 +2271,7 @@ export function getShareStatus(eventId: string): {
   ips?: string[]
   url?: string
   users?: { id: string; nickname: string; joinedAt: string }[]
-  tunnel?: { active: boolean; url?: string }
+  tunnel?: ReturnType<typeof getTunnelStatus>
 } {
   const session = sessions.get(eventId)
   if (!session) return { active: false }
@@ -2294,14 +2280,13 @@ export function getShareStatus(eventId: string): {
     nickname: u.nickname,
     joinedAt: u.joinedAt
   }))
-  const tunnelInfo = tunnels.get(eventId)
   return {
     active: true,
     port: session.port,
     ips: getLocalIPs(),
     url: `http://${getLocalIPs()[0] || 'localhost'}:${session.port}`,
     users: userList,
-    tunnel: tunnelInfo ? { active: true, url: tunnelInfo.url } : { active: false }
+    tunnel: getTunnelStatus(eventId)
   }
 }
 
@@ -2316,7 +2301,7 @@ function notifyRendererTunnelStatus(
   for (const win of wins) {
     win.webContents.send('share:tunnel-status', {
       eventId,
-      active: !!tunnelInfo,
+      active: !!tunnelInfo?.url,
       url: tunnelInfo?.url,
       status: extra?.status || (tunnelInfo ? 'connected' : 'inactive'),
       statusText: extra?.statusText || ''
@@ -2326,161 +2311,93 @@ function notifyRendererTunnelStatus(
 
 const MAX_TUNNEL_RECONNECTS = 3
 
-function createTunnelInstance(eventId: string, port: number): Tunnel {
-  const tunnel = Tunnel.quick(`http://localhost:${port}`)
-
-  tunnel.on('url', (url: string) => {
-    let info = tunnels.get(eventId)
-    if (info) {
-      info.url = url
-      info.reconnectAttempts = 0
-    } else {
-      info = { tunnel, url, reconnectAttempts: 0 }
-      tunnels.set(eventId, info)
-    }
-    notifyRendererTunnelStatus(eventId, { status: 'connected', statusText: url })
-    tunnel.emit('verified' as any, url)
-    console.log(
-      `[Share] Tunnel ${info.reconnectAttempts > 0 ? 're' : ''}connected for ${eventId}: ${url}`
-    )
-  })
-
-  tunnel.on('error', (err: Error) => {
-    console.error(`[Share] Tunnel error for ${eventId}:`, err.message)
-  })
-
-  tunnel.on('exit', (code: number | null) => {
-    const info = tunnels.get(eventId)
-    if (!info || info.tunnel !== tunnel) return
-
-    console.log(`[Share] Tunnel exited for ${eventId} (code: ${code})`)
-
-    // Check if we should reconnect
-    if (code !== 0 && info.reconnectAttempts < MAX_TUNNEL_RECONNECTS) {
-      info.reconnectAttempts++
-      const attempt = info.reconnectAttempts
-      notifyRendererTunnelStatus(eventId, {
-        status: 'reconnecting',
-        statusText: `连接断开，正在重连 (${attempt}/${MAX_TUNNEL_RECONNECTS})...`
-      })
-      console.log(
-        `[Share] Tunnel reconnect attempt ${attempt}/${MAX_TUNNEL_RECONNECTS} for ${eventId}`
-      )
-      // Clean up old tunnel and create new one
-      try {
-        tunnel.stop()
-      } catch {}
-      // Exponential backoff: 2s, 4s, 8s
-      const delay = 2000 * Math.pow(2, attempt - 1)
-      setTimeout(() => createTunnelInstance(eventId, port), delay)
-    } else {
-      // Give up
-      tunnels.delete(eventId)
-      if (info.healthCheckInterval) clearInterval(info.healthCheckInterval)
-      notifyRendererTunnelStatus(eventId, {
-        status: 'failed',
-        statusText: code === 0 ? '隧道已关闭' : `连接失败（已重试 ${info.reconnectAttempts} 次）`
-      })
-      console.log(`[Share] Tunnel gave up for ${eventId} (code: ${code})`)
-    }
-  })
-
-  return tunnel
-}
-
-function startTunnelHealthCheck(eventId: string): void {
-  const info = tunnels.get(eventId)
-  if (!info) return
-
-  // Check tunnel process health every 15 seconds
-  info.healthCheckInterval = setInterval(() => {
-    const current = tunnels.get(eventId)
-    if (!current) {
-      clearInterval(info.healthCheckInterval!)
-      return
-    }
-    const proc = current.tunnel.process
-    if (!proc || !proc.exitCode === null) {
-      // Process still running, all good
-      return
-    }
-    // Process exited, health check will trigger reconnect via 'exit' event
-  }, 15000)
-}
-
 export async function startTunnel(eventId: string): Promise<{ url: string }> {
-  // Close existing tunnel if any
   stopTunnel(eventId)
-
   const session = sessions.get(eventId)
-  if (!session) {
-    throw new Error('共享未启动，请先启动局域网共享')
-  }
+  if (!session) throw new Error('共享未启动，请先启动局域网共享')
 
   const port = session.port
+  return new Promise((resolve, reject) => {
+    let timer: ReturnType<typeof setTimeout>
+    let retries = 0
+    const info: TunnelInfo = {
+      controller: new AbortController(),
+      status: 'connecting',
+      statusText: '正在申请公网地址…',
+      cancel() {
+        clearTimeout(timer)
+        info.controller.abort()
+        reject(new Error('已取消公网共享'))
+      }
+    }
+    tunnels.set(eventId, info)
+    notifyRendererTunnelStatus(eventId, info)
 
-  return new Promise<{ url: string }>((resolve, reject) => {
-    const tunnel = createTunnelInstance(eventId, port)
-    let settled = false
-
-    const timeout = setTimeout(() => {
-      if (settled) return
-      settled = true
-      try {
-        tunnel.stop()
-      } catch {}
-      const info = tunnels.get(eventId)
-      if (info) {
-        if (info.healthCheckInterval) clearInterval(info.healthCheckInterval)
+    function attempt(): void {
+      if (tunnels.get(eventId) !== info) return
+      const controller = new AbortController()
+      info.controller = controller
+      const { signal } = controller
+      function fail(message: string, retry: boolean): void {
+        if (signal.aborted || tunnels.get(eventId) !== info) return
+        clearTimeout(timer)
+        controller.abort()
+        info.url = undefined
+        if (retry && retries < MAX_TUNNEL_RECONNECTS) {
+          retries++
+          info.status = 'reconnecting'
+          info.statusText = message + '，正在重连 (' + retries + '/' + MAX_TUNNEL_RECONNECTS + ')'
+          notifyRendererTunnelStatus(eventId, info)
+          timer = setTimeout(attempt, 2000 * 2 ** (retries - 1))
+          return
+        }
         tunnels.delete(eventId)
+        notifyRendererTunnelStatus(eventId, { status: 'failed', statusText: message })
+        reject(new Error(message))
       }
-      notifyRendererTunnelStatus(eventId, { status: 'failed', statusText: '连接超时，请检查网络' })
-      reject(new Error('隧道连接超时，请检查网络'))
-    }, 30000)
 
-    ;(tunnel as any).on('verified', (url: string) => {
-      if (settled) return
-      settled = true
-      clearTimeout(timeout)
-      const info = tunnels.get(eventId)
-      if (info) startTunnelHealthCheck(eventId)
-      resolve({ url })
-    })
-
-    tunnel.on('exit', (code: number | null) => {
-      if (settled) return
-      settled = true
-      clearTimeout(timeout)
-      const info = tunnels.get(eventId)
-      if (!info || info.reconnectAttempts === 0) {
-        notifyRendererTunnelStatus(eventId, {
-          status: 'failed',
-          statusText: `连接失败 (code: ${code})`
-        })
-        reject(new Error(`cloudflared 进程退出 (code: ${code})`))
-      }
-    })
+      timer = setTimeout(() => fail('连接超时，请检查网络或系统代理', false), 45000)
+      const binary = bin.replace(/app\.asar([\\/])/, 'app.asar.unpacked$1')
+      launchTunnel(binary, port, (url, options) => net.fetch(url, options), signal, url => {
+        if (signal.aborted) return
+        clearTimeout(timer)
+        info.url = url
+        info.status = 'connected'
+        info.statusText = ''
+        notifyRendererTunnelStatus(eventId, info)
+        resolve({ url })
+        timer = setTimeout(() => { retries = 0 }, 60000)
+      }).catch(error => {
+        const message = String(error.message)
+        if (/ENOENT|EACCES|EPERM/.test(message)) {
+          fail('无法启动 cloudflared，请检查安装文件和运行权限', false)
+        } else if (/429|HTTP 4/.test(message)) {
+          fail(message, false)
+        } else {
+          fail(/^(Cloudflare|无法连接|公网连接)/.test(message) ? message : '网络连接失败，请检查系统代理', true)
+        }
+      })
+    }
+    attempt()
   })
 }
 
 export function stopTunnel(eventId: string): void {
-  const existing = tunnels.get(eventId)
-  if (!existing) return
-
-  if (existing.healthCheckInterval) {
-    clearInterval(existing.healthCheckInterval)
-  }
-  try {
-    existing.tunnel.stop()
-  } catch {}
+  const info = tunnels.get(eventId)
+  if (!info) return
   tunnels.delete(eventId)
+  info.cancel()
   notifyRendererTunnelStatus(eventId, { status: 'inactive' })
-  console.log(`[Share] Tunnel stopped for ${eventId}`)
 }
 
-export function getTunnelStatus(eventId: string): { active: boolean; url?: string } {
+export function getTunnelStatus(eventId: string) {
   const info = tunnels.get(eventId)
-  return info ? { active: true, url: info.url } : { active: false }
+  return {
+    active: !!info?.url,
+    url: info?.url,
+    status: info?.status || 'inactive',
+    statusText: info?.statusText || ''
+  }
 }
 
 // ─── WebSocket Message Handler ─────────────────────────────────────────────

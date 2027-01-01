@@ -58,9 +58,10 @@ try {
     Copy-Item -LiteralPath $_.FullName -Destination $installDir -Recurse -Force
   }
 
-  $desktop = [Environment]::GetFolderPath('Desktop')
-  if ($desktop) {
-    $shortcut = Join-Path $desktop 'PhotoPeek.lnk'
+  foreach ($folder in @('Desktop', 'Programs')) {
+    $location = [Environment]::GetFolderPath($folder)
+    if (!$location) { continue }
+    $shortcut = Join-Path $location 'PhotoPeek.lnk'
     $shell = New-Object -ComObject WScript.Shell
     $link = $shell.CreateShortcut($shortcut)
     $link.TargetPath = Join-Path $installDir 'photopeek.exe'

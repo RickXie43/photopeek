@@ -199,10 +199,10 @@ export function ShareDialog({
           setShareInfo({ port: status.port, ips: status.ips, url: status.url })
           setConnectedUsers(status.users || [])
           // Restore tunnel state
-          if (status.tunnel?.active) {
-            setTunnelActive(true)
-            setTunnelUrl(status.tunnel.url || '')
-          }
+          setTunnelActive(!!status.tunnel?.active)
+          setTunnelUrl(status.tunnel?.url || '')
+          setTunnelStatus(status.tunnel?.status || 'inactive')
+          setTunnelStatusText(status.tunnel?.statusText || '')
         }
       } catch {}
     }
@@ -288,7 +288,7 @@ export function ShareDialog({
             )}
 
             {/* ── Public Tunnel ── */}
-            {tunnelActive || tunnelStatus === 'reconnecting' || tunnelStatus === 'failed' ? (
+            {tunnelActive || tunnelStatus === 'connecting' || tunnelStatus === 'reconnecting' || tunnelStatus === 'failed' ? (
               <div className={`rounded-lg p-3 space-y-2 ${
                 tunnelStatus === 'failed'
                   ? 'bg-red-50 dark:bg-red-900/20'
@@ -314,7 +314,7 @@ export function ShareDialog({
                     {tunnelStatus === 'failed' && '公网共享失败'}
                     {tunnelStatus === 'reconnecting' && '公网共享重连中'}
                     {tunnelStatus === 'connected' && '公网共享已开启'}
-                    {tunnelStatus === 'inactive' && '公网共享'}
+                    {tunnelStatus === 'connecting' && '正在开启公网共享'}
                   </span>
                   <span className="ml-auto flex items-center gap-1 text-xs">
                     {tunnelStatus === 'connected' && (
@@ -325,9 +325,7 @@ export function ShareDialog({
                       <><Loader2 size={12} className="animate-spin text-yellow-500" />
                         <span className="text-yellow-600 dark:text-yellow-400">重连中</span></>
                     )}
-                    {tunnelStatus === 'failed' && (
-                      <span className="text-red-600 dark:text-red-400">失败</span>
-                    )}
+
                   </span>
                 </div>
                 {/* Status text */}
@@ -354,9 +352,9 @@ export function ShareDialog({
                     </div>
                   </>
                 )}
-                <Button variant="danger" size="sm" onClick={handleTunnelStop} className="w-full mt-1 text-xs py-1.5">
+                <Button variant="danger" size="sm" onClick={tunnelStatus === 'failed' ? handleTunnelStart : handleTunnelStop} className="w-full mt-1 text-xs py-1.5">
                   <GlobeOff size={14} />
-                  关闭公网共享
+                  {tunnelStatus === 'failed' ? '重试公网共享' : '关闭公网共享'}
                 </Button>
               </div>
             ) : (
