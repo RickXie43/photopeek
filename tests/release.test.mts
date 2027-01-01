@@ -55,13 +55,27 @@ test('uses GitHub API without a stale cached response', async () => {
   assert.equal(result.zip?.digest, asset.digest)
 })
 
-test('API limit falls back to official tag with manual update only', async () => {
-  const result = await latestRelease('2.0.9', async (_, options) => {
-    if (options?.method !== 'HEAD') return new Response(null, { status: 403 })
-    return Object.defineProperty(new Response(), 'url', { value: releases + '/tag/v2.0.10' })
+test('API limit falls back to the official release manifest without Response.url', async () => {
+  const result = await latestRelease('2.0.9', async (input) => {
+    if (input !== releases + '/latest/download/SHA256SUMS.txt')
+      return new Response(null, { status: 403 })
+    return new Response(
+      'a'.repeat(64) +
+        '  photopeek-2.0.10-win-x64.zip\r\n' +
+        'b'.repeat(64) +
+        '  photopeek-2.0.10.dmg\n'
+    )
   })
   assert.equal(result.status, 'available')
-  assert.equal(result.zip, undefined)
+  assert.equal(result.zip?.url, url)
+  assert.equal(result.zip?.digest, asset.digest)
+})
+
+test('malformed or ambiguous release manifests fail closed', async () => {
+  const line = 'a'.repeat(64) + '  photopeek-2.0.10-win-x64.zip\n'
+  for (const body of ['invalid', line + line, line.replace('photopeek', 'other')]) {
+    await assert.rejects(latestRelease('2.0.9', async () => new Response(body)))
+  }
 })
 
 test('network failures do not indicate that the app is current', async () => {

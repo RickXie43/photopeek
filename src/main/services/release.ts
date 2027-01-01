@@ -52,15 +52,31 @@ export async function latestRelease(current: string, request: typeof fetch) {
     if (!response.ok) throw new Error(`GitHub HTTP ${response.status}`)
     return describeRelease(current, await response.json())
   } catch {
-    // GitHub's HTML redirect still identifies the release during API rate limiting.
-    // Without a verified asset digest only offer the official release page.
-    const response = await request(`${releases}/latest`, {
+    // Electron net.fetch can return an empty Response.url after redirects.
+    // The release workflow always publishes the exact Windows filename and SHA-256.
+    const response = await request(`${releases}/latest/download/SHA256SUMS.txt`, {
       ...options,
-      method: 'HEAD',
-      signal: AbortSignal.timeout(10000)
+      signal: AbortSignal.timeout(15000)
     })
-    const prefix = `${releases}/tag/`
-    if (!response.ok || !response.url.startsWith(prefix)) throw new Error('无法访问 GitHub 发布页')
-    return describeRelease(current, { tag_name: response.url.slice(prefix.length) })
+    if (!response.ok) throw new Error('无法访问 GitHub 发布清单')
+    const lines = (await response.text())
+      .split(/\r?\n/)
+      .filter((line) => line.endsWith('-win-x64.zip'))
+    const match =
+      lines.length === 1 &&
+      lines[0].match(/^([0-9a-f]{64})  photopeek-(\d+\.\d+\.\d+)-win-x64\.zip$/)
+    if (!match) throw new Error('无法识别 GitHub 发布清单')
+    const [, hash, version] = match
+    const name = `photopeek-${version}-win-x64.zip`
+    return describeRelease(current, {
+      tag_name: 'v' + version,
+      assets: [
+        {
+          name,
+          browser_download_url: `${releases}/download/v${version}/${name}`,
+          digest: 'sha256:' + hash
+        }
+      ]
+    })
   }
 }
