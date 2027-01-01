@@ -2,11 +2,13 @@ import React, { useState, useEffect } from 'react'
 import { Dialog } from '../ui/Dialog'
 import { Button } from '../ui/Button'
 import { FolderOpen, Info, Trash2 } from 'lucide-react'
+import { useUpdates } from '../../hooks/useUpdates'
 import { confirm } from '../ui/ConfirmDialog'
 
 interface SettingsData {
   libraryPath: string
   language: string
+  autoCheckUpdates: boolean
   nickname: string
 }
 
@@ -20,8 +22,10 @@ export function SettingsDialog({
   const [settings, setSettings] = useState<SettingsData>({
     libraryPath: '',
     language: 'zh-CN',
+    autoCheckUpdates: true,
     nickname: ''
   })
+  const updates = useUpdates()
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
 
@@ -81,6 +85,17 @@ export function SettingsDialog({
     }
   }
 
+  if (!open && updates.notice) {
+    return (
+      <button
+        className="fixed bottom-5 right-5 z-40 rounded-xl bg-blue-600 px-4 py-2 text-sm text-white shadow-lg"
+        onClick={updates.showSettings}
+      >
+        {updates.notice} · 查看更新
+      </button>
+    )
+  }
+
   return (
     <Dialog
       open={open}
@@ -90,7 +105,7 @@ export function SettingsDialog({
       title="设置"
       className="max-w-lg"
     >
-      <div className="space-y-6">
+      <div className="space-y-4">
         {/* Library Path */}
         <section>
           <div className="flex items-center gap-2 mb-2">
@@ -157,11 +172,42 @@ export function SettingsDialog({
             <Info size={16} className="text-gray-500" />
             <span className="text-sm font-medium text-gray-700 dark:text-gray-200">关于</span>
           </div>
-          <div className="text-xs text-gray-400 space-y-0.5">
-            <div>PhotoPeek v2.0.1</div>
-            <div>Electron + React + TypeScript</div>
+          <div className="space-y-2 text-xs text-gray-600 dark:text-gray-300">
+            <div className="flex items-center justify-between">
+              <span>PhotoPeek {updates.version && 'v' + updates.version}</span>
+              <Button size="sm" disabled={updates.busy} onClick={() => updates.check()}>
+                {updates.checking ? '检查中…' : '检查更新'}
+              </Button>
+            </div>
+            <label className="flex items-center gap-2">
+              <input
+                type="checkbox"
+                checked={settings.autoCheckUpdates}
+                onChange={(e) => setSettings((s) => ({ ...s, autoCheckUpdates: e.target.checked }))}
+              />
+              启动时自动检查更新
+            </label>
+            <div role="status" className={updates.error ? 'text-red-500' : ''}>
+              {updates.error || updates.message}
+            </div>
+            {(updates.available || updates.error) && (
+              <div className="flex gap-2">
+                {updates.canInstall && (
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    disabled={updates.busy}
+                    onClick={updates.install}
+                  >
+                    {updates.installing ? '下载并校验中…' : '下载并重启'}
+                  </Button>
+                )}
+                <Button size="sm" onClick={updates.openPage}>
+                  GitHub 发布页
+                </Button>
+              </div>
+            )}
           </div>
-          <UpdateChecker />
         </section>
 
         <div className="flex justify-end gap-2 pt-2">
@@ -250,73 +296,6 @@ function CacheClearAllButton(): React.JSX.Element {
       </Button>
       {status === 'success' && <div className="text-xs text-green-600 mt-1">{message}</div>}
       {status === 'error' && <div className="text-xs text-red-500 mt-1">{message}</div>}
-    </div>
-  )
-}
-
-function UpdateChecker(): React.JSX.Element {
-  const [checking, setChecking] = useState(false)
-  const [downloading, setDownloading] = useState(false)
-  const [result, setResult] = useState<{ message: string; isError: boolean } | null>(null)
-
-  const handleCheck = async (): Promise<void> => {
-    setChecking(true)
-    setResult(null)
-    try {
-      const res = (await window.electron.ipcRenderer.invoke('updates:checkLatest')) as {
-        latestVersion: string
-        downloadUrl: string
-        hasUpdate: boolean
-        error?: string
-      }
-      if (res.error) {
-        setResult({ message: `检查失败: ${res.error}`, isError: true })
-      } else if (res.hasUpdate && res.latestVersion) {
-        const confirmUpdate = window.confirm(
-          `发现新版本 ${res.latestVersion}，是否立即下载并安装？`
-        )
-        if (confirmUpdate) {
-          setDownloading(true)
-          setResult({ message: '正在下载更新...', isError: false })
-          const result = (await window.electron.ipcRenderer.invoke(
-            'updates:downloadAndInstall',
-            res.downloadUrl || ''
-          )) as { success: boolean; error?: string }
-          if (result.success) {
-            setResult({ message: '下载完成，正在安装...', isError: false })
-          } else {
-            setDownloading(false)
-            setResult({ message: `更新失败: ${result.error}`, isError: true })
-          }
-        } else {
-          setResult(null)
-        }
-      } else if (res.latestVersion) {
-        setResult({ message: `已是最新版本 (${res.latestVersion})`, isError: false })
-      } else {
-        setResult({ message: '无法获取版本信息', isError: true })
-      }
-    } catch (err: any) {
-      setResult({ message: `检查失败: ${err.message}`, isError: true })
-    } finally {
-      setChecking(false)
-    }
-  }
-
-  return (
-    <div className="mt-2">
-      <button
-        onClick={handleCheck}
-        disabled={checking || downloading}
-        className="text-xs text-[#007AFF] hover:text-[#0056CC] disabled:text-gray-400 disabled:cursor-not-allowed transition-colors"
-      >
-        {downloading ? '下载中...' : checking ? '检查中...' : '检查更新'}
-      </button>
-      {result && (
-        <div className={`text-xs mt-1 ${result.isError ? 'text-red-400' : 'text-green-500'}`}>
-          {result.message}
-        </div>
-      )}
     </div>
   )
 }

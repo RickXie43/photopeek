@@ -1,298 +1,120 @@
-import { app, ipcMain, shell } from 'electron'
-import * as https from 'https'
-import * as fs from 'fs'
-import * as path from 'path'
-import { spawn } from 'child_process'
+import { app, ipcMain, net, shell } from 'electron'
+import { createHash } from 'node:crypto'
+import { execFile, spawn } from 'node:child_process'
+import { once } from 'node:events'
+import { promises as fs } from 'node:fs'
+import * as path from 'node:path'
+import { promisify } from 'node:util'
+import { latestRelease, releases } from '../services/release'
 
-const GITHUB_REPO = 'RickXie43/photopeek'
-const GITEE_OWNER = 'RickXie43'
-const GITEE_REPO = 'photopeek'
-const GITEE_VERSION_URL = `https://gitee.com/${GITEE_OWNER}/${GITEE_REPO}/raw/master/version.json`
-const CURRENT_VERSION = `v${app.getVersion()}`
+const request: typeof fetch = (input, options) => net.fetch(input as string, options)
+const check = () => latestRelease(app.getVersion(), request)
+type Package = NonNullable<Awaited<ReturnType<typeof check>>['zip']>
 
-export interface CheckUpdateResult {
-  latestVersion: string
-  downloadUrl: string
-  hasUpdate: boolean
-  error?: string
-}
-
-/**
- * Compare two semver strings (e.g. "v2.0.0" vs "v2.1.0").
- * Returns true if versionA < versionB.
- */
-function semverLt(a: string, b: string): boolean {
-  const stripV = (s: string): string => s.replace(/^v/i, '')
-  const pa = stripV(a).split('.').map(Number)
-  const pb = stripV(b).split('.').map(Number)
-  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
-    const na = pa[i] || 0
-    const nb = pb[i] || 0
-    if (na !== nb) return na < nb
-  }
-  return false
-}
-
-function fetchJson(url: string, maxRedirects = 3): Promise<any> {
-  return new Promise((resolve, reject) => {
-    if (maxRedirects <= 0) {
-      reject(new Error('重定向次数过多'))
-      return
-    }
-    const req = https.get(url, { headers: { 'User-Agent': 'PhotoPeek' } }, (res) => {
-      // Follow redirects (e.g. Gitee raw -> CDN)
-      if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-        res.resume() // drain response
-        resolve(fetchJson(res.headers.location, maxRedirects - 1))
-        return
-      }
-      let data = ''
-      res.on('data', (chunk: string) => (data += chunk))
-      res.on('end', () => {
-        if (res.statusCode !== 200) {
-          let msg = `请求失败 (HTTP ${res.statusCode})`
-          try {
-            const body = JSON.parse(data)
-            if (body.message) msg += `: ${body.message}`
-          } catch {}
-          reject(new Error(msg))
-          return
-        }
-        try {
-          resolve(JSON.parse(data))
-        } catch {
-          reject(new Error('解析响应失败'))
-        }
-      })
-    })
-    req.on('error', reject)
-    req.setTimeout(10000, () => {
-      req.destroy()
-      reject(new Error('请求超时'))
-    })
-  })
-}
-
-/**
- * Fallback: follow the releases/latest redirect to extract version tag from URL.
- * Works when GitHub API is rate-limited or blocked.
- */
-function fetchLatestVersionFromRedirect(): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const req = https.get(
-      `https://github.com/${GITHUB_REPO}/releases/latest`,
-      { headers: { 'User-Agent': 'PhotoPeek' }, timeout: 10000 },
-      (res) => {
-        // GitHub redirects to /releases/tag/vX.X.X, extract version from location header
-        const location = res.headers.location || ''
-        const match = location.match(/\/releases\/tag\/(v[\d.]+)/i)
-        if (match) {
-          resolve(match[1])
-        } else {
-          reject(new Error('无法从重定向中提取版本号'))
-        }
-      }
-    )
-    req.on('error', reject)
-    req.setTimeout(10000, () => {
-      req.destroy()
-      reject(new Error('请求超时'))
-    })
-  })
-}
-
-/**
- * Fetch version info from Gitee version.json (国内源，速度快)
- */
-async function fetchVersionFromGitee(): Promise<{
-  latestVersion: string
-  downloadUrl: string
-}> {
-  const data = await fetchJson(GITEE_VERSION_URL)
-  const latestVersion: string = data?.latestVersion || ''
-  const downloadUrl: string = data?.downloadUrl || ''
-  if (!latestVersion) throw new Error('Gitee version.json 中缺少 latestVersion')
-  return { latestVersion, downloadUrl }
-}
-
-export function registerUpdateHandlers(): void {
-  ipcMain.handle('updates:checkLatest', async (): Promise<CheckUpdateResult> => {
-    const errors: string[] = []
-
-    // 1. Try Gitee (国内源，速度快)
-    try {
-      const { latestVersion, downloadUrl } = await fetchVersionFromGitee()
-      return {
-        latestVersion,
-        downloadUrl,
-        hasUpdate: semverLt(CURRENT_VERSION, latestVersion)
-      }
-    } catch (e) {
-      errors.push(`Gitee: ${(e as Error).message}`)
-    }
-
-    // 2. Fallback: GitHub API
-    try {
-      const release = await fetchJson(`https://api.github.com/repos/${GITHUB_REPO}/releases/latest`)
-      const latestVersion: string = release.tag_name || ''
-      const hasUpdate = latestVersion ? semverLt(CURRENT_VERSION, latestVersion) : false
-
-      // Find the Windows ZIP asset. NSIS setup executables are intentionally
-      // no longer published because their legacy decompressor is unreliable
-      // for this application size.
-      const assets: Array<{ name: string; browser_download_url: string }> = release.assets || []
-      const zipAsset = assets.find((a) => /-win(?:-x64)?\.zip$/i.test(a.name))
-      const downloadUrl = zipAsset?.browser_download_url || ''
-
-      return { latestVersion, downloadUrl, hasUpdate }
-    } catch (e) {
-      errors.push(`GitHub API: ${(e as Error).message}`)
-    }
-
-    // 3. Last resort: GitHub releases/latest redirect
-    try {
-      const version = await fetchLatestVersionFromRedirect()
-      if (version) {
-        return {
-          latestVersion: version,
-          downloadUrl: '',
-          hasUpdate: semverLt(CURRENT_VERSION, version)
-        }
-      }
-    } catch (e) {
-      errors.push(`GitHub redirect: ${(e as Error).message}`)
-    }
-
-    return {
-      latestVersion: '',
-      downloadUrl: '',
-      hasUpdate: false,
-      error: `检查更新失败: ${errors.join('; ')}`
-    }
-  })
-
-  /**
-   * Download a file from url to destination path.
-   */
-  ipcMain.handle('updates:openDownloadPage', async (_event, downloadUrl: string): Promise<void> => {
-    const url = downloadUrl || `https://github.com/${GITHUB_REPO}/releases/latest`
-    await shell.openExternal(url)
-  })
-
-  /**
-   * Download the Windows ZIP and update the running application.
-   * Extraction is delegated to PowerShell/.NET's ZIP implementation, so this
-   * path never loads an NSIS decompression plugin.
-   */
-  ipcMain.handle(
-    'updates:downloadAndInstall',
-    async (_event, downloadUrl: string): Promise<{ success: boolean; error?: string }> => {
-      try {
-        const tempDir = app.getPath('temp')
-        if (!downloadUrl || !isZipUrl(downloadUrl)) {
-          return {
-            success: false,
-            error: '更新源未提供 Windows ZIP 包，请打开下载页面手动下载。'
-          }
-        }
-
-        const zipPath = path.join(tempDir, `photopeek-update-${Date.now()}.zip`)
-
-        // Download ZIP package
-        await downloadFile(downloadUrl, zipPath)
-
-        const updateScriptPath = path.join(tempDir, `photopeek-update-${Date.now()}.ps1`)
-        const installDir = path.dirname(app.getPath('exe'))
-        const psQuote = (value: string): string => `'${value.replace(/'/g, "''")}'`
-        const updateScript = [
-          '$ErrorActionPreference = "Stop"',
-          `$zipPath = ${psQuote(zipPath)}`,
-          `$installDir = ${psQuote(installDir)}`,
-          `$exePath = ${psQuote(app.getPath('exe'))}`,
-          'while (Get-Process -Name "photopeek" -ErrorAction SilentlyContinue) { Start-Sleep -Milliseconds 500 }',
-          '$staging = Join-Path ([IO.Path]::GetTempPath()) ("photopeek-update-" + [guid]::NewGuid().ToString("N"))',
-          'New-Item -ItemType Directory -Path $staging -Force | Out-Null',
-          'Expand-Archive -LiteralPath $zipPath -DestinationPath $staging -Force',
-          'New-Item -ItemType Directory -Path $installDir -Force | Out-Null',
-          'Get-ChildItem -LiteralPath $staging -Force | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $installDir -Recurse -Force }',
-          'Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue',
-          'Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue',
-          'Start-Process -FilePath $exePath',
-          'Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue'
-        ].join('\r\n')
-        fs.writeFileSync(updateScriptPath, updateScript, 'utf-8')
-
-        // Spawn PowerShell detached so it survives app exit
-        const child = spawn(
-          'powershell.exe',
-          ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', updateScriptPath],
-          {
-            detached: true,
-            stdio: 'ignore',
-            windowsHide: true
-          }
-        )
-        child.unref()
-
-        // Quit the app — the PowerShell script will wait until we're fully gone
-        setImmediate(() => {
-          app.exit()
-        })
-
-        return { success: true }
-      } catch (e) {
-        return { success: false, error: (e as Error).message }
-      }
-    }
+function installed(): boolean {
+  const root = process.env.LOCALAPPDATA
+  return (
+    !!root &&
+    app.isPackaged &&
+    process.platform === 'win32' &&
+    process.arch === 'x64' &&
+    path.relative(path.join(root, 'Programs', 'photopeek', 'photopeek.exe'), app.getPath('exe')) ===
+      ''
   )
 }
 
-function isZipUrl(value: string): boolean {
+async function download(zip: Package, file: string): Promise<void> {
+  const response = await net.fetch(zip.url, {
+    credentials: 'omit',
+    cache: 'no-store',
+    signal: AbortSignal.timeout(600000)
+  })
+  if (!response.ok || !response.body) throw new Error(`下载失败 (HTTP ${response.status})`)
+  const hash = createHash('sha256')
+  const output = await fs.open(file, 'wx')
   try {
-    return new URL(value).pathname.toLowerCase().endsWith('.zip')
-  } catch {
-    return value.toLowerCase().split('?')[0].endsWith('.zip')
+    const reader = response.body.getReader()
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      hash.update(value)
+      await output.writeFile(value)
+    }
+  } finally {
+    await output.close()
+  }
+  if ('sha256:' + hash.digest('hex') !== zip.digest) throw new Error('更新包校验失败，已取消安装')
+}
+
+async function prepareUpdate(zip: Package, ensureIdle: () => void): Promise<void> {
+  const installDir = path.dirname(app.getPath('exe'))
+  const work = await fs.mkdtemp(path.join(path.dirname(installDir), '.photopeek-update-'))
+  const script = path.join(work, 'install.ps1')
+  const powershell = path.join(
+    process.env.SystemRoot || 'C:\\Windows',
+    'System32',
+    'WindowsPowerShell',
+    'v1.0',
+    'powershell.exe'
+  )
+  const args = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script]
+  const options = { cwd: work, windowsHide: true }
+  try {
+    await download(zip, path.join(work, 'update.zip'))
+    await fs.copyFile(
+      path.join(process.resourcesPath, 'app.asar.unpacked', 'resources', 'install-update.ps1'),
+      script
+    )
+    await promisify(execFile)(powershell, [...args, '-Prepare', '-Version', zip.version], options)
+    ensureIdle()
+    const child = spawn(powershell, [...args, '-ParentId', String(process.pid)], {
+      ...options,
+      cwd: path.dirname(work),
+      detached: true,
+      stdio: 'ignore'
+    })
+    await once(child, 'spawn')
+    child.unref()
+  } catch (error) {
+    await fs.rm(work, { recursive: true, force: true }).catch(() => {})
+    throw error
   }
 }
 
-/**
- * Download a file from a URL to a local destination path.
- * Follows HTTP redirects (e.g. Gitee raw -> CDN).
- */
-function downloadFile(url: string, dest: string): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const file = fs.createWriteStream(dest)
-    const req = https.get(url, { headers: { 'User-Agent': 'PhotoPeek' } }, (res) => {
-      // Follow redirects
-      if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-        res.resume()
-        file.close()
-        fs.unlink(dest, () => {})
-        resolve(downloadFile(res.headers.location as string, dest))
-        return
+export function registerUpdateHandlers(ensureIdle: () => void): void {
+  let installing = false
+  ipcMain.handle('updates:current', () => app.getVersion())
+  ipcMain.handle('updates:checkLatest', async () => {
+    try {
+      const { zip, ...result } = await check()
+      return { ...result, canInstall: installed() && !!zip }
+    } catch {
+      return { error: '无法确认最新版本，请检查网络或访问 GitHub 发布页。' }
+    }
+  })
+  ipcMain.handle('updates:openDownloadPage', () => shell.openExternal(`${releases}/latest`))
+  ipcMain.handle('updates:downloadAndInstall', async (_event, expected: string) => {
+    if (!installed() || installing) return { error: '当前无法自动安装，请前往发布页。' }
+    installing = true
+    try {
+      ensureIdle()
+      // Never execute a download URL or checksum provided by the renderer.
+      const release = await check()
+      if (!release.zip || expected !== release.latestVersion) {
+        throw new Error('发布信息已变更，请重新检查更新。')
       }
-      if (res.statusCode !== 200) {
-        file.close()
-        fs.unlink(dest, () => {})
-        reject(new Error(`下载失败 (HTTP ${res.statusCode})`))
-        return
+      await prepareUpdate(release.zip, ensureIdle)
+      setImmediate(() => app.quit())
+      return { success: true }
+    } catch (error) {
+      installing = false
+      console.error('[Update]', error)
+      return {
+        error:
+          error instanceof Error && !('code' in error)
+            ? error.message
+            : '更新失败，请稍后重试或前往发布页。'
       }
-      res.pipe(file)
-      file.on('finish', () => {
-        file.close()
-        resolve()
-      })
-    })
-    req.on('error', (err) => {
-      file.close()
-      fs.unlink(dest, () => {})
-      reject(err)
-    })
-    req.setTimeout(60000, () => {
-      req.destroy()
-      file.close()
-      fs.unlink(dest, () => {})
-      reject(new Error('下载超时'))
-    })
+    }
   })
 }

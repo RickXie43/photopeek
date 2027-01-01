@@ -32,6 +32,7 @@ let pendingPhotoRequests = 0
 const registerHandler = ipcMain.handle.bind(ipcMain)
 ipcMain.handle = (channel, listener) =>
   registerHandler(channel, async (event, ...args) => {
+    if (channel === 'updates:checkLatest') return listener(event, ...args)
     pendingOperations++
     try {
       return await listener(event, ...args)
@@ -429,7 +430,12 @@ app.whenReady().then(async () => {
   registerTagHandlers()
   registerShareHandlers()
   registerExportHandlers()
-  registerUpdateHandlers()
+  registerUpdateHandlers(() => {
+    if (startupTasksRunning || pendingOperations > 1) {
+      throw new Error('照片库正在处理任务，请等待任务完成后再更新。')
+    }
+    if (hasActiveShares()) throw new Error('请先停止照片共享，再更新应用。')
+  })
 
   // Settings IPC
   ipcMain.handle('settings:get', () => {

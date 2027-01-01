@@ -8,6 +8,7 @@ export interface PhotoPeekConfig {
   thumbnailSize: number
   autoSaveDb: boolean
   language: string
+  autoCheckUpdates: boolean
   nickname: string
 }
 
@@ -16,6 +17,7 @@ const DEFAULT_CONFIG: PhotoPeekConfig = {
   thumbnailSize: 200,
   autoSaveDb: true,
   language: 'zh-CN',
+  autoCheckUpdates: true,
   nickname: ''
 }
 
